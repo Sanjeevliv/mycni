@@ -67,6 +67,7 @@ mycni/
 ## Quickstart
 
 ### 1. Build Binaries and Run Tests
+
 ```bash
 # Build linux binaries for mycni-cni and mycni-agent
 make build
@@ -76,6 +77,7 @@ make test
 ```
 
 ### 2. Build Container Image and Load into Kind
+
 ```bash
 # Build container image with iptables, iproute2, and kmod
 make image
@@ -85,23 +87,29 @@ make kind-load
 ```
 
 ### 3. Deploy MyCNI DaemonSet across All Nodes
+
 ```bash
 # Apply RBAC and DaemonSet manifests
 make deploy
 ```
+
 Watch all nodes automatically transition to `Ready` and `CoreDNS` pods become `1/1 Running`:
+
 ```bash
 kubectl get nodes
 kubectl get pods -n kube-system
 ```
 
 ### 4. Run Concurrency Scale Test (30 Replicas)
+
 ```bash
 make test-scale
 ```
+
 Scales 30 pods across the cluster, confirms zero IP collisions, and checks IP allocations.
 
 ### 5. Inspect Agent Logs & Rollout Restarts
+
 ```bash
 # View live logs from DaemonSet agents
 make logs
