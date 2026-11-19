@@ -236,7 +236,7 @@ func (a *Agent) InitDataplane() error {
 	return nil
 }
 
-// WatchNodes programs direct routes when peer nodes join the cluster.
+// WatchNodes programs direct routes when peer nodes join, update, or leave the cluster.
 func (a *Agent) WatchNodes(ctx context.Context) error {
 	if a.k8sClient == nil {
 		return nil
@@ -244,18 +244,34 @@ func (a *Agent) WatchNodes(ctx context.Context) error {
 	factory := informers.NewSharedInformerFactory(a.k8sClient, a.cfg.SyncPeriod)
 	informer := factory.Core().V1().Nodes().Informer()
 
+	upsert := func(obj interface{}) {
+		node, ok := obj.(*corev1.Node)
+		if !ok || node.Name == a.cfg.NodeName {
+			return
+		}
+		if peer, ok := routing.ExtractNodeInfo(node); ok {
+			if err := routing.EnsureDirectRoute(1, peer.PodCIDR, peer.NodeIP); err != nil {
+				a.logger.Warn("failed to ensure peer route", "node", peer.Name, "podCIDR", peer.PodCIDR.String(), "error", err)
+			}
+		}
+	}
+
 	_, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj interface{}) {
-			if node, ok := obj.(*corev1.Node); ok && node.Name != a.cfg.NodeName {
-				if peer, ok := routing.ExtractNodeInfo(node); ok {
-					_ = routing.EnsureDirectRoute(1, peer.PodCIDR, peer.NodeIP)
+		AddFunc:    upsert,
+		UpdateFunc: func(_, newObj interface{}) { upsert(newObj) },
+		DeleteFunc: func(obj interface{}) {
+			node, ok := obj.(*corev1.Node)
+			if !ok {
+				if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+					node, _ = tombstone.Obj.(*corev1.Node)
 				}
 			}
-		},
-		DeleteFunc: func(obj interface{}) {
-			if node, ok := obj.(*corev1.Node); ok && node.Name != a.cfg.NodeName {
-				if peer, ok := routing.ExtractNodeInfo(node); ok {
-					_ = routing.DeleteDirectRoute(peer.PodCIDR)
+			if node == nil || node.Name == a.cfg.NodeName {
+				return
+			}
+			if peer, ok := routing.ExtractNodeInfo(node); ok {
+				if err := routing.DeleteDirectRoute(peer.PodCIDR); err != nil {
+					a.logger.Warn("failed to delete peer route", "node", peer.Name, "podCIDR", peer.PodCIDR.String(), "error", err)
 				}
 			}
 		},
