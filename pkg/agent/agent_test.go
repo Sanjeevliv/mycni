@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/sanjeevliv/mycni/pkg/ipam"
+	"github.com/sanjeevliv/mycni/pkg/routing"
 )
 
 func TestInstallCNIBinary(t *testing.T) {
@@ -209,4 +211,263 @@ func TestReconcileLeases(t *testing.T) {
 
 // Silence unused variable warning
 var _ = io.EOF
+
+type mockBackend struct {
+	mu          sync.Mutex
+	name        string
+	initVtepMAC net.HardwareAddr
+	added       []routing.NodeInfo
+	removed     []routing.NodeInfo
+	notify      chan struct{}
+}
+
+func newMockBackend(name string, vtepMAC net.HardwareAddr) *mockBackend {
+	return &mockBackend{
+		name:        name,
+		initVtepMAC: vtepMAC,
+		notify:      make(chan struct{}, 16),
+	}
+}
+
+func (m *mockBackend) Name() string {
+	return m.name
+}
+
+func (m *mockBackend) Init(local routing.NodeInfo) (routing.NodeInfo, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.initVtepMAC) > 0 {
+		local.VtepMAC = m.initVtepMAC
+	}
+	return local, nil
+}
+
+func (m *mockBackend) AddPeer(peer routing.NodeInfo) error {
+	m.mu.Lock()
+	m.added = append(m.added, peer)
+	m.mu.Unlock()
+	select {
+	case m.notify <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (m *mockBackend) RemovePeer(peer routing.NodeInfo) error {
+	m.mu.Lock()
+	m.removed = append(m.removed, peer)
+	m.mu.Unlock()
+	select {
+	case m.notify <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (m *mockBackend) snapshotAdded() []routing.NodeInfo {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]routing.NodeInfo, len(m.added))
+	copy(out, m.added)
+	return out
+}
+
+func (m *mockBackend) snapshotRemoved() []routing.NodeInfo {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]routing.NodeInfo, len(m.removed))
+	copy(out, m.removed)
+	return out
+}
+
+func waitForCondition(t *testing.T, notify <-chan struct{}, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+
+	for {
+		if cond() {
+			return
+		}
+		select {
+		case <-notify:
+		case <-deadline.C:
+			if !cond() {
+				t.Fatalf("timed out after %v waiting for condition", timeout)
+			}
+			return
+		}
+	}
+}
+
+func TestAgentAutoMTUAndBackendValidation(t *testing.T) {
+	agDirect, err := New(Config{NodeName: "n1", Backend: "", MTU: 0}, nil, nil)
+	if err != nil {
+		t.Fatalf("unexpected error for default backend: %v", err)
+	}
+	if agDirect.cfg.Backend != "direct" || agDirect.cfg.MTU != 1500 {
+		t.Errorf("expected backend=direct mtu=1500, got backend=%q mtu=%d", agDirect.cfg.Backend, agDirect.cfg.MTU)
+	}
+
+	confDir := t.TempDir()
+	agVXLAN, err := New(Config{
+		NodeName:   "n2",
+		PodCIDR:    "10.244.1.0/24",
+		Backend:    "vxlan",
+		MTU:        0,
+		CNIConfDir: confDir,
+		CNIDataDir: "/var/lib/cni/mycni",
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("unexpected error for vxlan backend: %v", err)
+	}
+	if agVXLAN.cfg.Backend != "vxlan" || agVXLAN.cfg.MTU != 1450 {
+		t.Errorf("expected backend=vxlan mtu=1450, got backend=%q mtu=%d", agVXLAN.cfg.Backend, agVXLAN.cfg.MTU)
+	}
+	if err := agVXLAN.RenderCNIConfig(); err != nil {
+		t.Fatalf("RenderCNIConfig failed: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(confDir, "10-mycni.conf"))
+	if err != nil {
+		t.Fatalf("failed to read rendered config: %v", err)
+	}
+	var parsed map[string]interface{}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("failed to parse rendered config: %v", err)
+	}
+	if parsed["mtu"] != float64(1450) {
+		t.Errorf("expected rendered CNI config mtu=1450, got %v", parsed["mtu"])
+	}
+
+	agCustomMTU, err := New(Config{NodeName: "n3", Backend: "vxlan", MTU: 1400}, nil, nil)
+	if err != nil {
+		t.Fatalf("unexpected error for custom MTU: %v", err)
+	}
+	if agCustomMTU.cfg.MTU != 1400 {
+		t.Errorf("expected explicit mtu 1400 to be preserved, got %d", agCustomMTU.cfg.MTU)
+	}
+
+	if _, err := New(Config{NodeName: "n4", Backend: "invalid"}, nil, nil); err == nil {
+		t.Error("expected error for invalid backend")
+	}
+}
+
+func TestInitRoutingAnnotatesVtepMAC(t *testing.T) {
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "mycni-control-plane"},
+		Spec:       corev1.NodeSpec{PodCIDR: "10.244.0.0/24"},
+		Status: corev1.NodeStatus{
+			Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "172.18.0.2"}},
+		},
+	}
+
+	fakeClient := fake.NewSimpleClientset(node)
+	ag, err := New(Config{NodeName: "mycni-control-plane", Backend: "vxlan"}, fakeClient, nil)
+	if err != nil {
+		t.Fatalf("failed to create agent: %v", err)
+	}
+
+	mac, _ := net.ParseMAC("02:42:ac:12:00:02")
+	ag.SetBackend(newMockBackend("vxlan", mac))
+
+	if err := ag.InitRouting(context.Background()); err != nil {
+		t.Fatalf("InitRouting failed: %v", err)
+	}
+
+	updated, err := fakeClient.CoreV1().Nodes().Get(context.Background(), "mycni-control-plane", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("failed to get node: %v", err)
+	}
+	if got := updated.Annotations[routing.AnnotationVtepMAC]; got != "02:42:ac:12:00:02" {
+		t.Errorf("expected annotation %s=02:42:ac:12:00:02, got %q", routing.AnnotationVtepMAC, got)
+	}
+}
+
+func TestWatchNodesDispatchesToBackend(t *testing.T) {
+	selfNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "mycni-worker"},
+		Spec:       corev1.NodeSpec{PodCIDR: "10.244.1.0/24"},
+		Status: corev1.NodeStatus{
+			Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "172.18.0.3"}},
+		},
+	}
+	peerNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "mycni-worker2"},
+		Spec:       corev1.NodeSpec{PodCIDR: "10.244.2.0/24"},
+		Status: corev1.NodeStatus{
+			Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "172.18.0.4"}},
+		},
+	}
+
+	fakeClient := fake.NewSimpleClientset(selfNode, peerNode)
+	ag, err := New(Config{NodeName: "mycni-worker", Backend: "vxlan"}, fakeClient, nil)
+	if err != nil {
+		t.Fatalf("failed to create agent: %v", err)
+	}
+
+	mb := newMockBackend("vxlan", nil)
+	ag.SetBackend(mb)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if err := ag.WatchNodes(ctx); err != nil {
+		t.Fatalf("WatchNodes failed: %v", err)
+	}
+
+	waitForCondition(t, mb.notify, 2*time.Second, func() bool {
+		for _, p := range mb.snapshotAdded() {
+			if p.Name == "mycni-worker2" {
+				return true
+			}
+		}
+		return false
+	})
+
+	currentPeer, err := fakeClient.CoreV1().Nodes().Get(ctx, "mycni-worker2", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("failed to get peer node: %v", err)
+	}
+	updatedPeer := currentPeer.DeepCopy()
+	if updatedPeer.Annotations == nil {
+		updatedPeer.Annotations = map[string]string{}
+	}
+	updatedPeer.Annotations[routing.AnnotationVtepMAC] = "02:42:ac:12:00:04"
+	if _, err := fakeClient.CoreV1().Nodes().Update(ctx, updatedPeer, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("failed to update peer node: %v", err)
+	}
+
+	waitForCondition(t, mb.notify, 2*time.Second, func() bool {
+		for _, p := range mb.snapshotAdded() {
+			if p.Name == "mycni-worker2" && p.VtepMAC.String() == "02:42:ac:12:00:04" {
+				return true
+			}
+		}
+		return false
+	})
+
+	if err := fakeClient.CoreV1().Nodes().Delete(ctx, "mycni-worker2", metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("failed to delete peer node: %v", err)
+	}
+
+	waitForCondition(t, mb.notify, 2*time.Second, func() bool {
+		for _, p := range mb.snapshotRemoved() {
+			if p.Name == "mycni-worker2" {
+				return true
+			}
+		}
+		return false
+	})
+
+	for _, p := range mb.snapshotAdded() {
+		if p.Name == "mycni-worker" {
+			t.Errorf("AddPeer should never be called for local node %q", p.Name)
+		}
+	}
+	for _, p := range mb.snapshotRemoved() {
+		if p.Name == "mycni-worker" {
+			t.Errorf("RemovePeer should never be called for local node %q", p.Name)
+		}
+	}
+}
 
