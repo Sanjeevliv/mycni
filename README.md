@@ -4,7 +4,7 @@
 
 ---
 
-## Current Status: Milestone 2 (M2) Complete ✅
+## Current Status: Milestone 4 (M4) — VXLAN Overlay Core Complete ✅
 
 - [x] **M0: Environment & Manual Networking Lab**
   - Multi-node `kind` cluster with default CNI disabled (`10.244.0.0/16` podSubnet).
@@ -31,6 +31,11 @@
   - Dynamic route controller in `mycni-agent` watching Kubernetes `Node` events.
   - Direct L3 host routes (`proto 77`) via Netlink across all cluster nodes.
   - E2E cross-node connectivity test suite verified via `make e2e`.
+- [x] **M4: Cross-Node Connectivity — VXLAN Overlay (Core)**
+  - Pluggable `routing.Backend` interface supporting `--backend=direct` and `--backend=vxlan`.
+  - VTEP interface (`mycni.vxlan`, VNI 1, UDP port 4789, `nolearning`) initialized via Netlink with `<podCIDR.IP>/32`.
+  - Node annotation exchange via `mycni.io/vtep-mac` and Netlink programming of static ARP neighbors, bridge FDB entries, and `onlink` routes (`proto 77`).
+  - Automatic pod MTU selection (`1450` in VXLAN mode, `1500` in direct mode) rendered into `10-mycni.conf`.
 
 ---
 
@@ -116,4 +121,14 @@ make logs
 
 # Test zero-downtime rolling restart
 make redeploy
+```
+
+### 6. Switch to VXLAN Overlay Mode & Run E2E
+
+```bash
+# Deploy DaemonSet with BACKEND=vxlan (auto-sets MTU=1450 and creates mycni.vxlan)
+make deploy-vxlan
+
+# Verify VXLAN VTEP, FDB, neighbor, proto 77 routes, and cross-node pod ping
+make e2e BACKEND=vxlan
 ```

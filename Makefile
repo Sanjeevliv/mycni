@@ -7,8 +7,9 @@ CNI_BIN := $(BIN_DIR)/mycni-cni
 AGENT_BIN := $(BIN_DIR)/mycni-agent
 IMAGE_NAME ?= mycni:latest
 CLUSTER_NAME ?= mycni
+BACKEND ?= direct
 
-.PHONY: all build build-cni build-agent test image kind-load deploy redeploy logs e2e test-scale clean install-worker
+.PHONY: all build build-cni build-agent test image kind-load deploy deploy-vxlan redeploy logs e2e test-scale clean install-worker
 
 all: build
 
@@ -34,6 +35,10 @@ kind-load:
 deploy:
 	kubectl apply -f deploy/mycni.yaml
 
+deploy-vxlan: deploy
+	kubectl -n kube-system set env ds/mycni-agent BACKEND=vxlan
+	kubectl -n kube-system rollout status ds/mycni-agent --timeout=60s
+
 redeploy: image kind-load
 	kubectl -n kube-system rollout restart ds/mycni-agent
 	kubectl -n kube-system rollout status ds/mycni-agent --timeout=60s
@@ -42,7 +47,7 @@ logs:
 	kubectl -n kube-system logs -l k8s-app=mycni --tail=100 -f
 
 e2e:
-	bash ./test/e2e/e2e.sh
+	BACKEND=$(BACKEND) bash ./test/e2e/e2e.sh
 
 test-scale:
 	kubectl apply -f test/manifests/m2-scale-test.yaml

@@ -89,6 +89,8 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            - name: BACKEND
+              value: "direct" # "direct" or "vxlan"
             - name: CNI_BIN_SRC
               value: "/bin/mycni-cni"
             - name: CNI_BIN_DIR
