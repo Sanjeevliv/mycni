@@ -14,6 +14,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
@@ -28,6 +29,7 @@ type Config struct {
 	NodeName    string
 	PodCIDR     string
 	ClusterCIDR string
+	Backend     string
 	BridgeName  string
 	MTU         int
 	CNIBinSrc   string
@@ -41,8 +43,9 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{
 		ClusterCIDR: "10.244.0.0/16",
+		Backend:     "direct",
 		BridgeName:  "mycni0",
-		MTU:         1500,
+		MTU:         0,
 		CNIBinSrc:   "/bin/mycni-cni",
 		CNIBinDir:   "/host/opt/cni/bin",
 		CNIConfDir:  "/host/etc/cni/net.d",
@@ -58,6 +61,8 @@ type Agent struct {
 	k8sClient kubernetes.Interface
 	logger    *slog.Logger
 	ipam      *ipam.IPAM
+	backend   routing.Backend
+	localNode routing.NodeInfo
 }
 
 // New creates a new Agent instance.
@@ -65,11 +70,18 @@ func New(cfg Config, client kubernetes.Interface, logger *slog.Logger) (*Agent, 
 	if cfg.NodeName == "" {
 		return nil, fmt.Errorf("nodeName cannot be empty")
 	}
+	if cfg.Backend == "" {
+		cfg.Backend = "direct"
+	}
 	if cfg.BridgeName == "" {
 		cfg.BridgeName = "mycni0"
 	}
 	if cfg.MTU <= 0 {
-		cfg.MTU = 1500
+		if cfg.Backend == "vxlan" {
+			cfg.MTU = routing.DefaultVXLANMTU
+		} else {
+			cfg.MTU = routing.DefaultMTU
+		}
 	}
 	if cfg.SyncPeriod <= 0 {
 		cfg.SyncPeriod = 30 * time.Second
@@ -81,11 +93,22 @@ func New(cfg Config, client kubernetes.Interface, logger *slog.Logger) (*Agent, 
 		logger = slog.Default()
 	}
 
+	backend, err := routing.NewBackend(cfg.Backend, cfg.MTU)
+	if err != nil {
+		return nil, err
+	}
+
 	return &Agent{
 		cfg:       cfg,
 		k8sClient: client,
 		logger:    logger,
+		backend:   backend,
 	}, nil
+}
+
+// SetBackend overrides the routing backend (used for testing).
+func (a *Agent) SetBackend(b routing.Backend) {
+	a.backend = b
 }
 
 // InstallCNIBinary atomically copies the CNI plugin executable to the host directory.
@@ -195,6 +218,129 @@ func (a *Agent) FetchPodCIDR(ctx context.Context) (string, error) {
 	return podCIDR, nil
 }
 
+// FetchLocalNodeInfo queries the Kubernetes API for the local node's PodCIDR and InternalIP.
+func (a *Agent) FetchLocalNodeInfo(ctx context.Context) (routing.NodeInfo, error) {
+	if a.k8sClient == nil {
+		return routing.NodeInfo{}, fmt.Errorf("kubernetes client is required to fetch local node info")
+	}
+
+	a.logger.Info("querying Kubernetes API for local node metadata", "node", a.cfg.NodeName)
+	node, err := a.k8sClient.CoreV1().Nodes().Get(ctx, a.cfg.NodeName, metav1.GetOptions{})
+	if err != nil {
+		return routing.NodeInfo{}, fmt.Errorf("failed to get node %q: %w", a.cfg.NodeName, err)
+	}
+
+	info, ok := routing.ExtractNodeInfo(node)
+	if !ok {
+		rawCIDR := a.cfg.PodCIDR
+		if rawCIDR == "" && len(node.Spec.PodCIDRs) > 0 {
+			rawCIDR = node.Spec.PodCIDRs[0]
+		}
+		if rawCIDR == "" {
+			return routing.NodeInfo{}, fmt.Errorf("node %q has no podCIDR assigned by controller-manager", a.cfg.NodeName)
+		}
+		_, podCIDR, err := net.ParseCIDR(rawCIDR)
+		if err != nil {
+			return routing.NodeInfo{}, fmt.Errorf("invalid podCIDR %q for node %q: %w", rawCIDR, a.cfg.NodeName, err)
+		}
+		podCIDR.IP = podCIDR.IP.Mask(podCIDR.Mask).To4()
+		if podCIDR.IP == nil {
+			return routing.NodeInfo{}, fmt.Errorf("podCIDR %q for node %q must be IPv4", rawCIDR, a.cfg.NodeName)
+		}
+
+		var nodeIP net.IP
+		for _, addr := range node.Status.Addresses {
+			if addr.Type == corev1.NodeInternalIP {
+				if ip := net.ParseIP(addr.Address); ip != nil && ip.To4() != nil {
+					nodeIP = ip.To4()
+					break
+				}
+			}
+		}
+		if nodeIP == nil {
+			return routing.NodeInfo{}, fmt.Errorf("node %q has no IPv4 InternalIP address", a.cfg.NodeName)
+		}
+
+		var vtepMAC net.HardwareAddr
+		if rawMAC := node.Annotations[routing.AnnotationVtepMAC]; rawMAC != "" {
+			if parsed, macErr := net.ParseMAC(rawMAC); macErr == nil {
+				vtepMAC = parsed
+			}
+		}
+
+		info = routing.NodeInfo{
+			Name:    node.Name,
+			NodeIP:  nodeIP,
+			PodCIDR: podCIDR,
+			VtepMAC: vtepMAC,
+		}
+	}
+
+	a.cfg.PodCIDR = info.PodCIDR.String()
+	a.localNode = info
+	return info, nil
+}
+
+// AnnotateVtepMAC publishes the node's VTEP MAC address on its Kubernetes Node annotations.
+func (a *Agent) AnnotateVtepMAC(ctx context.Context, mac net.HardwareAddr) error {
+	if a.k8sClient == nil || len(mac) == 0 {
+		return nil
+	}
+
+	patchPayload := map[string]interface{}{
+		"metadata": map[string]interface{}{
+			"annotations": map[string]string{
+				routing.AnnotationVtepMAC: mac.String(),
+			},
+		},
+	}
+	patchData, err := json.Marshal(patchPayload)
+	if err != nil {
+		return fmt.Errorf("failed to marshal VTEP MAC annotation patch: %w", err)
+	}
+
+	if _, err := a.k8sClient.CoreV1().Nodes().Patch(ctx, a.cfg.NodeName, types.MergePatchType, patchData, metav1.PatchOptions{}); err != nil {
+		return fmt.Errorf("failed to annotate node %q with VTEP MAC: %w", a.cfg.NodeName, err)
+	}
+
+	a.logger.Info("annotated node with VTEP MAC", "node", a.cfg.NodeName, "vtepMAC", mac.String())
+	return nil
+}
+
+// InitRouting initializes the configured routing backend and publishes VTEP metadata if needed.
+func (a *Agent) InitRouting(ctx context.Context) error {
+	if a.backend == nil {
+		return nil
+	}
+
+	if a.localNode.NodeIP == nil || a.localNode.PodCIDR == nil {
+		if a.k8sClient != nil {
+			if _, err := a.FetchLocalNodeInfo(ctx); err != nil {
+				return err
+			}
+		}
+	}
+
+	updated, err := a.backend.Init(a.localNode)
+	if err != nil {
+		return fmt.Errorf("routing backend %q init failed: %w", a.backend.Name(), err)
+	}
+	a.localNode = updated
+
+	if len(updated.VtepMAC) > 0 && a.k8sClient != nil {
+		if err := a.AnnotateVtepMAC(ctx, updated.VtepMAC); err != nil {
+			return err
+		}
+	}
+
+	a.logger.Info("initialized routing backend",
+		"backend", a.backend.Name(),
+		"nodeIP", updated.NodeIP,
+		"vtepMAC", updated.VtepMAC.String(),
+	)
+	return nil
+}
+
 // InitDataplane configures kernel sysctls, bridge interface, and iptables MASQUERADE.
 func (a *Agent) InitDataplane() error {
 	// 1. Enable sysctls
@@ -236,9 +382,9 @@ func (a *Agent) InitDataplane() error {
 	return nil
 }
 
-// WatchNodes programs direct routes when peer nodes join, update, or leave the cluster.
+// WatchNodes programs peer routes/tunnels when peer nodes join, update, or leave the cluster.
 func (a *Agent) WatchNodes(ctx context.Context) error {
-	if a.k8sClient == nil {
+	if a.k8sClient == nil || a.backend == nil {
 		return nil
 	}
 	factory := informers.NewSharedInformerFactory(a.k8sClient, a.cfg.SyncPeriod)
@@ -250,8 +396,8 @@ func (a *Agent) WatchNodes(ctx context.Context) error {
 			return
 		}
 		if peer, ok := routing.ExtractNodeInfo(node); ok {
-			if err := routing.EnsureDirectRoute(1, peer.PodCIDR, peer.NodeIP); err != nil {
-				a.logger.Warn("failed to ensure peer route", "node", peer.Name, "podCIDR", peer.PodCIDR.String(), "error", err)
+			if err := a.backend.AddPeer(peer); err != nil {
+				a.logger.Warn("failed to add/update peer route", "backend", a.backend.Name(), "node", peer.Name, "podCIDR", peer.PodCIDR.String(), "error", err)
 			}
 		}
 	}
@@ -270,8 +416,8 @@ func (a *Agent) WatchNodes(ctx context.Context) error {
 				return
 			}
 			if peer, ok := routing.ExtractNodeInfo(node); ok {
-				if err := routing.DeleteDirectRoute(peer.PodCIDR); err != nil {
-					a.logger.Warn("failed to delete peer route", "node", peer.Name, "podCIDR", peer.PodCIDR.String(), "error", err)
+				if err := a.backend.RemovePeer(peer); err != nil {
+					a.logger.Warn("failed to remove peer route", "backend", a.backend.Name(), "node", peer.Name, "podCIDR", peer.PodCIDR.String(), "error", err)
 				}
 			}
 		},
@@ -333,9 +479,19 @@ func (a *Agent) ReconcileLeases(ctx context.Context) error {
 func (a *Agent) Bootstrap(ctx context.Context) error {
 	a.logger.Info("starting mycni-agent node bootstrapping", "node", a.cfg.NodeName)
 
-	// Step 1: Discover or wait for podCIDR
+	// Step 1: Discover or wait for podCIDR / local node metadata
 	for {
-		cid, err := a.FetchPodCIDR(ctx)
+		var cid string
+		var err error
+		if a.k8sClient != nil {
+			var info routing.NodeInfo
+			info, err = a.FetchLocalNodeInfo(ctx)
+			if err == nil && info.PodCIDR != nil {
+				cid = info.PodCIDR.String()
+			}
+		} else {
+			cid, err = a.FetchPodCIDR(ctx)
+		}
 		if err == nil && cid != "" {
 			a.logger.Info("successfully resolved node podCIDR", "podCIDR", cid)
 			break
@@ -363,12 +519,17 @@ func (a *Agent) Bootstrap(ctx context.Context) error {
 		return fmt.Errorf("failed to initialize dataplane: %w", err)
 	}
 
-	// Step 5: Startup IPAM lease reconciliation
+	// Step 5: Initialize routing backend
+	if err := a.InitRouting(ctx); err != nil {
+		return fmt.Errorf("failed to initialize routing: %w", err)
+	}
+
+	// Step 6: Startup IPAM lease reconciliation
 	if err := a.ReconcileLeases(ctx); err != nil {
 		a.logger.Warn("initial IPAM reconciliation warning", "error", err)
 	}
 
-	a.logger.Info("node bootstrapping complete", "node", a.cfg.NodeName, "podCIDR", a.cfg.PodCIDR)
+	a.logger.Info("node bootstrapping complete", "node", a.cfg.NodeName, "podCIDR", a.cfg.PodCIDR, "backend", a.cfg.Backend, "mtu", a.cfg.MTU)
 	return nil
 }
 
@@ -377,7 +538,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	if err := a.Bootstrap(ctx); err != nil {
 		return err
 	}
-	_ = a.WatchNodes(ctx)
+	if err := a.WatchNodes(ctx); err != nil {
+		return fmt.Errorf("failed to start node watcher: %w", err)
+	}
 
 	ticker := time.NewTicker(a.cfg.SyncPeriod)
 	defer ticker.Stop()

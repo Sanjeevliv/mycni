@@ -24,6 +24,7 @@ func main() {
 		nodeName    string
 		podCIDR     string
 		clusterCIDR string
+		backend     string
 		bridgeName  string
 		mtu         int
 		cniBinSrc   string
@@ -44,8 +45,9 @@ func main() {
 	flag.StringVar(&nodeName, "node-name", getEnvOrDefault("NODE_NAME", ""), "Kubernetes node name")
 	flag.StringVar(&podCIDR, "pod-cidr", getEnvOrDefault("POD_CIDR", ""), "Node Pod CIDR (auto-detected if omitted)")
 	flag.StringVar(&clusterCIDR, "cluster-cidr", getEnvOrDefault("CLUSTER_CIDR", "10.244.0.0/16"), "Cluster-wide Pod CIDR for NAT masquerade")
+	flag.StringVar(&backend, "backend", getEnvOrDefault("BACKEND", "direct"), "Cross-node routing backend (direct or vxlan)")
 	flag.StringVar(&bridgeName, "bridge", "mycni0", "Bridge interface name")
-	flag.IntVar(&mtu, "mtu", 1500, "MTU for bridge and pod veth interfaces")
+	flag.IntVar(&mtu, "mtu", 0, "MTU for bridge and pod veth interfaces (0 = auto: 1500 direct, 1450 vxlan)")
 	flag.StringVar(&cniBinSrc, "cni-bin-src", getEnvOrDefault("CNI_BIN_SRC", "/bin/mycni-cni"), "Source path of mycni-cni binary to install")
 	flag.StringVar(&cniBinDir, "cni-bin-dir", getEnvOrDefault("CNI_BIN_DIR", "/host/opt/cni/bin"), "Target host directory for CNI binaries")
 	flag.StringVar(&cniConfDir, "cni-conf-dir", getEnvOrDefault("CNI_CONF_DIR", "/host/etc/cni/net.d"), "Target host directory for CNI configs")
@@ -74,6 +76,7 @@ func main() {
 		NodeName:    nodeName,
 		PodCIDR:     podCIDR,
 		ClusterCIDR: clusterCIDR,
+		Backend:     backend,
 		BridgeName:  bridgeName,
 		MTU:         mtu,
 		CNIBinSrc:   cniBinSrc,
@@ -93,7 +96,7 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	logger.Info("starting mycni-agent daemon", "node", nodeName, "version", "v0.1.0-m2")
+	logger.Info("starting mycni-agent daemon", "node", nodeName, "version", "v0.2.0-m4", "backend", backend)
 	if err := nodeAgent.Run(ctx); err != nil && err != context.Canceled {
 		logger.Error("agent failed", "error", err)
 		os.Exit(1)
